@@ -1248,3 +1248,77 @@ func TestPvEnablePhasesSwitchSettling(t *testing.T) {
 	require.Equal(t, minA, lp.pvMaxCurrent(surplus, 0, false, false), "enable timer must not restart")
 	require.Equal(t, 1, lp.phases)
 }
+
+func TestPlanMaxPowerPhases(t *testing.T) {
+	const (
+		kW3p = 11040.0
+		kW2p = 7360.0
+		kW1p = 3680.0
+	)
+
+	for _, tc := range []struct {
+		desc     string
+		currents [][]float64
+		measured int
+		expected float64
+	}{
+		{"nothing measured", nil, 0, kW3p},
+		{"3p", [][]float64{{16, 16, 16}}, 3, kW3p},
+		{"2p vehicle", [][]float64{{16, 16, 0}}, 2, kW2p},
+		{"1p vehicle", [][]float64{{16, 0, 0}}, 1, kW1p},
+		{"1p vehicle just below min current", [][]float64{{5.2, 0, 0}}, 1, kW1p},
+		{"3p, then low current on 2p", [][]float64{{6, 6, 6}, {1.2, 1.1, 0.9}}, 2, kW3p},
+		{"low current on 2p first", [][]float64{{1.2, 1.1, 0.9}}, 2, kW3p},
+		{"ramp-up on 1p first", [][]float64{{1.84, 0.05, 0.05}}, 1, kW3p},
+		{"3p, then ramp-up with late L3", [][]float64{{16, 16, 16}, {7.72, 8.79, 0.05}}, 2, kW3p},
+		{"ramp-up with late L3, then 3p", [][]float64{{7.72, 8.79, 0.05}, {16, 16, 16}}, 3, kW3p},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			lp := &Loadpoint{
+				log:        util.NewLogger("foo"),
+				clock:      clock.NewMock(),
+				charger:    api.NewMockCharger(gomock.NewController(t)),
+				status:     api.StatusC,
+				phases:     3,
+				minCurrent: 6,
+				maxCurrent: 16,
+			}
+
+			for _, currents := range tc.currents {
+				lp.chargeCurrents = currents
+				lp.phasesFromChargeCurrents()
+			}
+
+			require.Equal(t, tc.measured, lp.GetMeasuredPhases(), "control keeps using the last measurement")
+			require.Equal(t, tc.expected, lp.PlanMaxPower())
+
+			// next vehicle or phase switch starts over
+			lp.ResetMeasuredPhases()
+			require.Equal(t, kW3p, lp.PlanMaxPower())
+		})
+	}
+}
+
+// heating devices may really run on a single phase below min current
+func TestPlanMaxPowerPhasesIntegratedDevice(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	charger := struct {
+		*api.MockCharger
+		*api.MockFeatureDescriber
+	}{api.NewMockCharger(ctrl), api.NewMockFeatureDescriber(ctrl)}
+	charger.MockFeatureDescriber.EXPECT().Features().Return([]api.Feature{api.IntegratedDevice}).AnyTimes()
+
+	lp := &Loadpoint{
+		log:            util.NewLogger("foo"),
+		clock:          clock.NewMock(),
+		charger:        charger,
+		status:         api.StatusC,
+		phases:         3,
+		minCurrent:     6,
+		maxCurrent:     16,
+		chargeCurrents: []float64{2, 0, 0},
+	}
+
+	lp.phasesFromChargeCurrents()
+	require.Equal(t, 3680.0, lp.PlanMaxPower())
+}

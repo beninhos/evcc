@@ -140,6 +140,7 @@ type Loadpoint struct {
 	enabled             bool             // Charger enabled state
 	phases              int              // Charger enabled phases, guarded by mutex
 	measuredPhases      int              // Charger physically measured phases
+	planPhases          int              // Highest phases measured at charging current since connect or phase switch
 	offeredCurrent      float64          // Charger current limit
 	socUpdated          time.Time        // Soc updated timestamp (poll: connected)
 	vehicleDetect       time.Time        // Vehicle connected timestamp
@@ -2266,8 +2267,15 @@ func (lp *Loadpoint) phasesFromChargeCurrents() {
 		}
 
 		if phases >= 1 {
+			// auxiliary load or ramp-up may use less phases than charging, don't plan with it
+			charging := lp.chargerHasFeature(api.IntegratedDevice) ||
+				slices.Max(lp.chargeCurrents) >= lp.effectiveMinCurrent()-minActiveCurrent
+
 			lp.Lock()
 			lp.measuredPhases = phases
+			if charging {
+				lp.planPhases = max(lp.planPhases, phases)
+			}
 			lp.Unlock()
 
 			lp.log.DEBUG.Printf("detected active phases: %dp", phases)

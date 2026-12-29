@@ -80,7 +80,7 @@ func (lp *Loadpoint) nextVehiclePlan() (time.Time, int, int) {
 	// calculate fresh plan
 	if v := lp.GetVehicle(); v != nil {
 		// calculate earliest required plan start
-		if plan := lp.nextActivePlan(lp.effectiveMaxPower(), lp.vehiclePlans(v, 1)); plan != nil {
+		if plan := lp.nextActivePlan(lp.planMaxPower(), lp.vehiclePlans(v, 1)); plan != nil {
 			return plan.End, plan.Soc, plan.Id
 		}
 	}
@@ -316,9 +316,30 @@ func (lp *Loadpoint) EffectiveMaxPower() float64 {
 	return lp.effectiveMaxPower()
 }
 
+// PlanMaxPower returns the max power assumed for plan durations
+func (lp *Loadpoint) PlanMaxPower() float64 {
+	lp.RLock()
+	defer lp.RUnlock()
+
+	if circuitMaxPower := circuitMaxPower(lp.circuit); circuitMaxPower > 0 {
+		return min(lp.planMaxPower(), circuitMaxPower)
+	}
+
+	return lp.planMaxPower()
+}
+
+func (lp *Loadpoint) planMaxPower() float64 {
+	return lp.maxPower(lp.maxPhases(lp.planPhases))
+}
+
 // effectiveMaxPower returns the effective max power taking vehicle capabilities and phase scaling into account
 func (lp *Loadpoint) effectiveMaxPower() float64 {
-	res := grid.CurrentToPower(lp.effectiveMaxCurrent(), lp.maxActivePhases())
+	return lp.maxPower(lp.maxActivePhases())
+}
+
+// maxPower returns the max power for the given phases taking vehicle capabilities into account
+func (lp *Loadpoint) maxPower(phases int) float64 {
+	res := grid.CurrentToPower(lp.effectiveMaxCurrent(), phases)
 	if lp.vehicle != nil {
 		if maxPower, ok := lp.vehicle.OnIdentified().GetMaxPower(); ok {
 			return min(maxPower, res)
