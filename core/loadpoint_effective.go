@@ -317,14 +317,19 @@ func (lp *Loadpoint) PlanMaxPower() float64 {
 
 func (lp *Loadpoint) planMaxPower() float64 {
 	if p := circuitChainMaxPower(lp.circuit); p > 0 {
-		return min(lp.effectiveMaxPower(), p)
+		return min(lp.maxPower(lp.maxPhases(lp.planPhases)), p)
 	}
-	return lp.effectiveMaxPower()
+	return lp.maxPower(lp.maxPhases(lp.planPhases))
 }
 
 // effectiveMaxPower returns the effective max power taking vehicle capabilities and phase scaling into account
 func (lp *Loadpoint) effectiveMaxPower() float64 {
-	res := grid.CurrentToPower(lp.effectiveMaxCurrent(), lp.maxActivePhases())
+	return lp.maxPower(lp.maxActivePhases())
+}
+
+// maxPower returns the max power for the given phases taking vehicle capabilities into account
+func (lp *Loadpoint) maxPower(phases int) float64 {
+	res := grid.CurrentToPower(lp.effectiveMaxCurrent(), phases)
 	if lp.vehicle != nil {
 		if maxPower, ok := lp.vehicle.OnIdentified().GetMaxPower(); ok {
 			return min(maxPower, res)

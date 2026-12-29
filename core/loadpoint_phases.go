@@ -51,6 +51,7 @@ func (lp *Loadpoint) ResetMeasuredPhases() {
 // resetMeasuredPhases resets measured phases to unknown on vehicle disconnect, phase switch or phase api call
 func (lp *Loadpoint) resetMeasuredPhases() {
 	lp.measuredPhases = 0
+	lp.planPhases = 0
 	lp.publish(keys.PhasesActive, lp.activePhases())
 }
 
@@ -128,8 +129,12 @@ func (lp *Loadpoint) MaxActivePhases() int {
 
 // maxActivePhases returns the maximum number of active phases for the loadpoint.
 func (lp *Loadpoint) maxActivePhases() int {
+	return lp.maxPhases(lp.getMeasuredPhases())
+}
+
+// maxPhases returns the maximum number of phases for the loadpoint given the measured phases
+func (lp *Loadpoint) maxPhases(measured int) int {
 	physical := lp.phases
-	measured := lp.getMeasuredPhases()
 	vehicle := lp.getVehiclePhases()
 	charger := lp.getChargerPhysicalPhases()
 
