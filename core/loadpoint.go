@@ -193,14 +193,15 @@ type Loadpoint struct {
 	wakeUpTimer    *Timer           // Vehicle wake-up timeout
 
 	// charge progress
-	vehicleSoc              float64       // Vehicle or charger soc
-	vehicleRange            int64         // Vehicle range in km
-	chargeDuration          time.Duration // Charge duration
-	connectedDuration       time.Duration // Connection duration
-	energyMetrics           EnergyMetrics // Stats for charged energy by session
-	chargeRemainingDuration time.Duration // Remaining charge duration
-	chargeRemainingEnergy   float64       // Remaining charge energy in kWh
-	progress                *Progress     // Step-wise progress indicator
+	vehicleSoc              float64            // Vehicle or charger soc
+	vehicleRange            int64              // Vehicle range in km
+	chargeDuration          time.Duration      // Charge duration
+	connectedDuration       time.Duration      // Connection duration
+	energyMetrics           EnergyMetrics      // Stats for charged energy by session
+	socEnergy               energyInterpolator // charged energy for soc estimation
+	chargeRemainingDuration time.Duration      // Remaining charge duration
+	chargeRemainingEnergy   float64            // Remaining charge energy in kWh
+	progress                *Progress          // Step-wise progress indicator
 
 	// session log
 	db      *session.DB
@@ -2475,7 +2476,8 @@ func (lp *Loadpoint) publishSocAndRange() {
 	if socEstimator != nil {
 		// nil soc extrapolates from charged energy while vehicle api is unavailable;
 		// don't overwrite a known soc while a freshly created estimator returns 0
-		if soc := socEstimator.Soc(socR, lp.GetChargedEnergy()); socR != nil || soc > 0 {
+		energy := lp.socEnergy.update(lp.clock.Now(), lp.GetChargedEnergy(), lp.chargePower)
+		if soc := socEstimator.Soc(socR, energy); socR != nil || soc > 0 {
 			lp.vehicleSoc = soc
 			lp.log.DEBUG.Printf("vehicle soc (estimator): %.0f%%", lp.vehicleSoc)
 		}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
 
@@ -772,5 +774,54 @@ func TestReconnectVehicle(t *testing.T) {
 			// vehicle detected
 			assert.Equal(t, vehicle, lp.vehicle, "vehicle should be detected")
 		})
+	}
+}
+
+// a charger reporting energy in 1 kWh steps lags behind the soc reported by the vehicle.
+// Energy charged before a soc change must not be counted again on top of the new soc.
+func TestEstimateSocCoarseChargedEnergy(t *testing.T) {
+	const (
+		power     = 11000.0          // W
+		perSoc    = 450.0            // Wh per soc percent
+		cycle     = 30 * time.Second // control cycle
+		startSoc  = 27
+		targetSoc = 60
+	)
+
+	ctrl := gomock.NewController(t)
+	clck := clock.NewMock()
+
+	vehicle := api.NewMockVehicle(ctrl)
+	vehicle.EXPECT().Capacity().Return(43.5).AnyTimes()
+	expectVehiclePublish(vehicle)
+
+	var energy float64
+	vehicle.EXPECT().Soc().DoAndReturn(func() (float64, error) {
+		return math.Floor(startSoc + energy/perSoc), nil
+	}).AnyTimes()
+
+	log := util.NewLogger("foo")
+	lp := &Loadpoint{
+		log:          log,
+		bus:          evbus.New(),
+		clock:        clck,
+		charger:      api.NewMockCharger(ctrl),
+		vehicle:      vehicle,
+		chargeMeter:  newChargeMeter(&Null{}), // silence nil panics
+		chargeRater:  &Null{},                 // silence nil panics
+		chargeTimer:  &Null{},                 // silence nil panics
+		socEstimator: soc.NewEstimator(log, vehicle),
+		status:       api.StatusC,
+		chargePower:  power,
+	}
+
+	for startSoc+energy/perSoc < targetSoc {
+		lp.energyMetrics.Update(math.Floor(energy / 1e3)) // charger reports full kWh only
+		lp.publishSocAndRange()
+
+		require.InDelta(t, startSoc+energy/perSoc, lp.vehicleSoc, 1, "charged %.0fWh", energy)
+
+		clck.Add(cycle)
+		energy += power * cycle.Hours()
 	}
 }
