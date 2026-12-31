@@ -8,6 +8,7 @@ const (
 	Mode              = "mode"             // charge mode
 	DefaultMode       = "defaultMode"      // default charge mode
 	AlwaysCharge      = "alwaysCharge"     // smart mode: charge continuously at least at min power (off/on/once)
+	ChargeGradient    = "chargeGradient"   // learned vehicle energy per soc percent
 	Charger           = "charger"          // charger ref
 	Meter             = "meter"            // meter ref
 	TempSensor        = "tempSensor"       // temp sensor ref

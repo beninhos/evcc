@@ -195,3 +195,61 @@ func TestEstimatorConcurrentAccess(t *testing.T) {
 	})
 	wg.Wait()
 }
+
+type gradientStore struct{ g Gradient }
+
+func (s *gradientStore) Get() (Gradient, error) { return s.g, nil }
+func (s *gradientStore) Set(g Gradient)         { s.g = g }
+
+// without interpolation the vehicle soc is published as is, but the charge gradient is still learned and stored
+func TestSocLearnWithoutInterpolation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	vehicle := api.NewMockVehicle(ctrl)
+	vehicle.EXPECT().Capacity().Return(10.0).AnyTimes() // 100 Wh per soc percent at 100% efficiency
+
+	store := new(gradientStore)
+	ce := NewEstimator(util.NewLogger("foo"), vehicle).Interpolate(false).WithStore(store)
+
+	// 105 Wh per percent: 95% efficiency
+	for e := 0.0; e <= 1260; e += 21 {
+		soc := float64(int(20 + e/105))
+		assert.Equal(t, soc, ce.Soc(&soc, e), "no interpolation at %.0fWh", e)
+	}
+
+	// api unavailable: keep the last soc, do not extrapolate
+	assert.Equal(t, 32.0, ce.Soc(nil, 2000))
+
+	// stored: 10% at the 85% default plus 12% measured at 95%
+	assert.InDelta(t, 22, store.g.Soc, 0.01)
+	assert.InDelta(t, 10*100/0.85+1260, store.g.Energy, 1)
+
+	// next session starts from the average instead of 85%
+	ce.Reset()
+	assert.InDelta(t, 10*store.g.Energy/store.g.Soc/100, ce.RemainingChargeDuration(100, 1000).Hours(), 0.01, "from 0 to 100% at 1 kW")
+}
+
+// a session replaces its own measurement, older measurements fade
+func TestSocGradientAverage(t *testing.T) {
+	g := Gradient{Energy: 1000, Soc: 10}
+	assert.Equal(t, Gradient{Energy: 3000, Soc: 30}, g.add(Gradient{Energy: 2000, Soc: 20}))
+	assert.Equal(t, Gradient{Energy: 20000, Soc: 200}, Gradient{Energy: 19000, Soc: 190}.add(Gradient{Energy: 2000, Soc: 20}))
+}
+
+func TestSocStoredGradient(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	vehicle := api.NewMockVehicle(ctrl)
+	vehicle.EXPECT().Capacity().Return(10.0).AnyTimes()
+
+	for _, tc := range []struct {
+		stored Gradient
+		hours  float64
+	}{
+		{Gradient{}, 10 / 0.85},                                   // nothing stored: default
+		{Gradient{Energy: 100 * 100 / 0.95, Soc: 100}, 10 / 0.95}, // learned
+		{Gradient{Energy: 100 * 100 / 0.2, Soc: 100}, 10 / 0.85},  // implausible: default
+		{Gradient{Energy: 100 * 100 / 3, Soc: 100}, 10 / 0.85},    // implausible: default
+	} {
+		ce := NewEstimator(util.NewLogger("foo"), vehicle).WithStore(&gradientStore{tc.stored})
+		assert.InDelta(t, tc.hours, ce.RemainingChargeDuration(100, 1000).Hours(), 0.01, "stored %v", tc.stored)
+	}
+}

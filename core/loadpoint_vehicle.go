@@ -146,8 +146,12 @@ func (lp *Loadpoint) getVehicleAndSocEstimator() (api.Vehicle, *soc.Estimator) {
 func (lp *Loadpoint) setActiveVehicle(v api.Vehicle) {
 	// always start a fresh estimator, also when re-assigning the same vehicle
 	var estimator *soc.Estimator
-	if v != nil && v.Capacity() > 0 && (lp.Soc.Estimate == nil || *lp.Soc.Estimate) {
-		estimator = soc.NewEstimator(lp.log, v)
+	// without soc estimation the vehicle soc is used as is, the estimator still learns the charge efficiency
+	if v != nil && v.Capacity() > 0 {
+		estimator = soc.NewEstimator(lp.log, v).Interpolate(lp.Soc.Estimate == nil || *lp.Soc.Estimate)
+		if s, ok := vehicle.Settings(lp.log, v).(interface{ ChargeGradient() soc.GradientStore }); ok {
+			estimator.WithStore(s.ChargeGradient())
+		}
 	}
 
 	lp.vmu.Lock()

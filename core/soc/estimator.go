@@ -17,46 +17,118 @@ const (
 
 	// power reduction per soc percent above maxChargeSoc
 	powerPerSoc = (maxChargePower - minChargePower) / (100 - maxChargeSoc)
+
+	// plausible range of a learned charge efficiency
+	minEfficiency = 0.5
+	maxEfficiency = 1.2
+
+	// soc increase in % the default efficiency counts as, and of measurements remembered before older ones fade
+	defaultSoc = 10.0
+	maxSoc     = 200.0
 )
+
+// GradientStore persists the learned charge gradient of a vehicle across sessions
+type GradientStore interface {
+	Get() (Gradient, error)
+	Set(Gradient)
+}
+
+// Gradient accumulates charged energy over the soc increase it was measured with
+type Gradient struct {
+	Energy float64 `json:"energy"` // charged energy in Wh
+	Soc    float64 `json:"soc"`    // soc increase in %
+}
+
+// efficiency returns the charge efficiency the gradient implies for the capacity in Wh and if it is plausible
+func (g Gradient) efficiency(capacity float64) (float64, bool) {
+	if g.Soc <= 0 || g.Energy <= 0 {
+		return 0, false
+	}
+	eff := capacity / (g.Energy / g.Soc * 100)
+	return eff, eff >= minEfficiency && eff <= maxEfficiency
+}
+
+// add returns the sum with the given measurement, scaled down to at most maxSoc so older measurements fade
+func (g Gradient) add(m Gradient) Gradient {
+	g.Energy += m.Energy
+	g.Soc += m.Soc
+	if g.Soc > maxSoc {
+		g.Energy *= maxSoc / g.Soc
+		g.Soc = maxSoc
+	}
+	return g
+}
 
 // Estimator provides vehicle soc and charge duration
 // Vehicle Soc can be estimated to provide more granularity
 type Estimator struct {
-	mu       sync.Mutex
-	log      *util.Logger
-	capacity float64 // vehicle capacity in Wh
+	mu          sync.Mutex
+	log         *util.Logger
+	capacity    float64       // vehicle capacity in Wh
+	interpolate bool          // estimate soc between vehicle soc updates
+	store       GradientStore // optional store of the charge gradient learned in previous sessions
 
 	session
 }
 
 // session holds the per-session estimator state
 type session struct {
-	energyPerSocStep  float64 // energy per soc percent in Wh
-	vehicleSoc        float64 // estimated vehicle soc in %
-	initialSoc        float64 // first received valid vehicle soc in %
-	initialEnergy     float64 // energy counter at first valid soc in Wh
-	prevSoc           float64 // vehicle soc at last soc change in %
-	prevChargedEnergy float64 // charged energy at last soc change in Wh
-	sampled           bool    // a valid vehicle soc was received
+	energyPerSocStep  float64  // energy per soc percent in Wh
+	vehicleSoc        float64  // estimated vehicle soc in %
+	initialSoc        float64  // first received valid vehicle soc in %
+	initialEnergy     float64  // energy counter at first valid soc in Wh
+	prevSoc           float64  // vehicle soc at last soc change in %
+	prevChargedEnergy float64  // charged energy at last soc change in Wh
+	sampled           bool     // a valid vehicle soc was received
+	prior             Gradient // gradient learned before this session
 }
 
 // NewEstimator creates new estimator
 func NewEstimator(log *util.Logger, vehicle api.Vehicle) *Estimator {
 	s := &Estimator{
-		log:      log,
-		capacity: vehicle.Capacity() * 1e3,
+		log:         log,
+		capacity:    vehicle.Capacity() * 1e3,
+		interpolate: true,
 	}
 	s.Reset()
 	return s
 }
 
-// Reset clears session samples and restores the initial charging efficiency.
+// Interpolate sets if soc is estimated between vehicle soc updates. Without, the vehicle soc is used as is
+// and only the charge efficiency is learned for duration and energy estimates.
+func (s *Estimator) Interpolate(interpolate bool) *Estimator {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.interpolate = interpolate
+	return s
+}
+
+// WithStore starts each session from the average of previous sessions and stores it including the current one
+func (s *Estimator) WithStore(store GradientStore) *Estimator {
+	s.mu.Lock()
+	s.store = store
+	s.mu.Unlock()
+	s.Reset()
+	return s
+}
+
+// Reset clears session samples and restores the learned or the initial charging efficiency.
 func (s *Estimator) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prior := Gradient{Energy: defaultSoc * s.capacity / ChargeEfficiency / 100, Soc: defaultSoc}
+	if s.store != nil {
+		if g, err := s.store.Get(); err == nil {
+			if _, ok := g.efficiency(s.capacity); ok {
+				prior = g
+			}
+		}
+	}
+
 	s.session = session{
-		energyPerSocStep: s.capacity / ChargeEfficiency / 100,
+		energyPerSocStep: prior.Energy / prior.Soc,
+		prior:            prior,
 	}
 }
 
@@ -124,7 +196,7 @@ func (s *Estimator) Soc(fetchedSoc *float64, chargedEnergy float64) float64 {
 	if fetchedSoc == nil {
 		// extrapolate soc from charged energy while no vehicle soc is available,
 		// never below the current estimate to stay monotonic across energy resets
-		if energyDelta := max(chargedEnergy, 0) - s.prevChargedEnergy; s.sampled && energyDelta >= 0 {
+		if energyDelta := max(chargedEnergy, 0) - s.prevChargedEnergy; s.interpolate && s.sampled && energyDelta >= 0 {
 			s.vehicleSoc = min(max(s.vehicleSoc, s.prevSoc+energyDelta/s.energyPerSocStep), 100)
 			s.log.DEBUG.Printf("soc extrapolated: %.2f%%", s.vehicleSoc)
 		}
@@ -138,6 +210,11 @@ func (s *Estimator) Soc(fetchedSoc *float64, chargedEnergy float64) float64 {
 	// no soc change and no energy reset: interpolate soc from charged energy.
 	// the first valid soc always takes the sampling path below to seed the baseline.
 	if s.sampled && socDelta == 0 && energyDelta >= 0 {
+		if !s.interpolate {
+			s.vehicleSoc = *fetchedSoc
+			return s.vehicleSoc
+		}
+
 		s.vehicleSoc = min(*fetchedSoc+energyDelta/s.energyPerSocStep, 100)
 		s.log.DEBUG.Printf("soc estimated: %.2f%% (vehicle: %.2f%%)", s.vehicleSoc, *fetchedSoc)
 		return s.vehicleSoc
@@ -158,6 +235,13 @@ func (s *Estimator) Soc(fetchedSoc *float64, chargedEnergy float64) float64 {
 	if socDiff > 10 && energyDiff > 0 {
 		s.energyPerSocStep = energyDiff / socDiff
 		s.log.DEBUG.Printf("soc gradient updated: soc: %.1f%%, socDiff: %.1f%%, energyDiff: %.0fWh, energyPerSocStep: %.1fWh, virtualCapacity: %.0fWh", s.vehicleSoc, socDiff, energyDiff, s.energyPerSocStep, s.virtualCapacity())
+
+		// the session replaces its own previous measurement, so it counts once
+		if m := (Gradient{Energy: energyDiff, Soc: socDiff}); s.store != nil {
+			if _, ok := m.efficiency(s.capacity); ok {
+				s.store.Set(s.prior.add(m))
+			}
+		}
 	}
 
 	// sample charged energy at soc change

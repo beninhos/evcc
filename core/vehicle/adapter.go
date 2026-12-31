@@ -8,6 +8,7 @@ import (
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/keys"
 	"github.com/evcc-io/evcc/core/loadpoint"
+	"github.com/evcc-io/evcc/core/soc"
 	"github.com/evcc-io/evcc/db/settings"
 	"github.com/evcc-io/evcc/util"
 )
@@ -28,6 +29,24 @@ type adapter struct {
 
 func (v *adapter) key() string {
 	return fmt.Sprintf("vehicle.%s.", v.name)
+}
+
+// gradientStore persists the learned charge gradient in the settings
+type gradientStore string
+
+func (k gradientStore) Get() (soc.Gradient, error) {
+	var g soc.Gradient
+	err := settings.Json(string(k), &g)
+	return g, err
+}
+
+func (k gradientStore) Set(g soc.Gradient) {
+	_ = settings.SetJson(string(k), g)
+}
+
+// ChargeGradient returns the store of the learned charge gradient
+func (v *adapter) ChargeGradient() soc.GradientStore {
+	return gradientStore(v.key() + keys.ChargeGradient)
 }
 
 func (v *adapter) publish() {

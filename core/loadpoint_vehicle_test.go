@@ -825,3 +825,51 @@ func TestEstimateSocCoarseChargedEnergy(t *testing.T) {
 		energy += power * cycle.Hours()
 	}
 }
+
+// without soc estimation the vehicle soc is published as is, while the charge efficiency is still learned
+func TestSocWithoutEstimation(t *testing.T) {
+	const (
+		power  = 11000.0 // W
+		perSoc = 450.0   // Wh per soc percent
+		cycle  = 30 * time.Second
+	)
+
+	ctrl := gomock.NewController(t)
+	clck := clock.NewMock()
+
+	vehicle := api.NewMockVehicle(ctrl)
+	vehicle.EXPECT().Capacity().Return(43.5).AnyTimes()
+	expectVehiclePublish(vehicle)
+
+	var energy float64
+	vehicle.EXPECT().Soc().DoAndReturn(func() (float64, error) {
+		return math.Floor(27 + energy/perSoc), nil
+	}).AnyTimes()
+
+	estimate := false
+	lp := NewLoadpoint(util.NewLogger("foo"), settings.NewDatabaseSettingsAdapter("foo"))
+	lp.clock = clck
+	lp.charger = api.NewMockCharger(ctrl)
+	lp.chargeMeter = newChargeMeter(&Null{})
+	lp.chargeRater = &Null{}
+	lp.chargeTimer = &Null{}
+	lp.status = api.StatusC
+	lp.chargePower = power
+	lp.Soc.Estimate = &estimate
+
+	lp.setActiveVehicle(vehicle)
+	require.NotNil(t, lp.socEstimator, "estimator learns without estimation")
+	initial := lp.socEstimator.RemainingChargeDuration(100, power)
+
+	for 27+energy/perSoc < 60 {
+		lp.energyMetrics.Update(math.Floor(energy / 1e3))
+		lp.publishSocAndRange()
+		require.Equal(t, math.Floor(27+energy/perSoc), lp.vehicleSoc, "vehicle soc as is at %.0fWh", energy)
+
+		clck.Add(cycle)
+		energy += power * cycle.Hours()
+	}
+
+	// 450 Wh per percent is 97% efficiency, faster than the 85% default
+	assert.Less(t, lp.socEstimator.RemainingChargeDuration(100, power), initial)
+}
